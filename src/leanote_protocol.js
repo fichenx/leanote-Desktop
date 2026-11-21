@@ -1,4 +1,5 @@
 const { app, protocol } = require('electron');
+var pathUtil = require('path');
 var File = require('./file_main');
 
 var leanoteProtocol = {
@@ -34,11 +35,36 @@ var leanoteProtocol = {
                 var prefix = 'leanote://public';
                 // leanote://public/libs/MathJax/MathJax.js?config=TeX-AMS_HTML Failed to load resource: net::ERR_FILE_NOT_FOUND
                 if (url.substr(0, prefix.length) == prefix) {
-                    var path = app.getAppPath() + url.substr('leanote:/'.length);
-                    if (path.indexOf('?') >= 0) {
-                        path = path.substr(0, path.indexOf('?'));
+                    // 安全修复：对路径做解码 + 规范化，拒绝目录穿越，
+                    // 并确保最终文件仍位于应用目录内。
+                    var rawPath = url.substr('leanote:/'.length);
+                    // 去掉 query / hash
+                    rawPath = rawPath.split('?')[0].split('#')[0];
+
+                    var decodedPath;
+                    try {
+                        decodedPath = decodeURIComponent(rawPath);
+                    } catch (e) {
+                        console.error('非法的 leanote:// 路径: ' + url);
+                        return callback();
                     }
-                    callback({ path: path });
+
+                    // 先检查解码后的原始路径，防止 .. 被 normalize 折叠前逃逸
+                    var decodedSegments = decodedPath.split(/[\\/]/);
+                    if (decodedPath.indexOf('\0') >= 0 || decodedSegments.indexOf('..') >= 0) {
+                        console.error('拒绝目录穿越的 leanote:// 路径: ' + url);
+                        return callback();
+                    }
+
+                    var normalizedPath = pathUtil.normalize(decodedPath).replace(/\\/g, '/');
+
+                    var basePath = pathUtil.resolve(app.getAppPath());
+                    var filePath = pathUtil.resolve(basePath, normalizedPath.replace(/^\/+/, ''));
+                    if (filePath !== basePath && filePath.indexOf(basePath + pathUtil.sep) !== 0) {
+                        console.error('拒绝访问应用目录之外的路径: ' + url);
+                        return callback();
+                    }
+                    callback({ path: filePath });
                 }
             }
             // var url = request.url.substr(7);

@@ -1,14 +1,17 @@
 // var app = require('electron').app;  // Module to control application life.
 const {app, BrowserWindow, crashReporter, Tray, Menu, ipcMain: ipc} = require('electron');
+var path = require('path');
 var pdfMain = require('./src/pdf_main');
 var appIcon;
 
 // Report crashes to our server.
+// 安全修复：不再自动上传崩溃转储（可能包含笔记内容等隐私数据），
+// 改为仅本地收集，待用户显式同意后再提交。
 crashReporter.start({
   productName: 'Leanote',
   companyName: 'Leanote',
   submitURL: 'https://leanote.com/leanote-desktop/crash-reporter',
-  autoSubmit: true
+  autoSubmit: false
 });
 
 require('@electron/remote/main').initialize()
@@ -229,32 +232,75 @@ function openIt() {
   });
 
   // open login.html and note.html
+  // 安全修复：渲染层只能打开白名单内的内置页面，且不再把渲染层传入的对象
+  // 直接当作 BrowserWindow 参数（可被用于任意 html 路径 / 任意窗口配置）。
+  const ALLOWED_PAGES = ['note.html', 'login.html'];
+  const APP_DIR = path.resolve(__dirname);
+
+  function parseOpenUrlArg(arg) {
+    if (!arg || typeof arg !== 'object') {
+      return null;
+    }
+
+    var html = typeof arg.html === 'string' ? arg.html : '';
+    var sepIndex = html.search(/[?#]/);
+    var pageName = sepIndex >= 0 ? html.slice(0, sepIndex) : html;
+    var query = sepIndex >= 0 ? html.slice(sepIndex) : '';
+
+    if (ALLOWED_PAGES.indexOf(pageName) < 0) {
+      return null;
+    }
+
+    var pagePath = path.resolve(APP_DIR, pageName);
+    // 再次确认最终路径确实位于应用目录内
+    if (pagePath.indexOf(APP_DIR + path.sep) !== 0) {
+      return null;
+    }
+
+    function num(value, defaultValue) {
+      return typeof value === 'number' && isFinite(value) ? value : defaultValue;
+    }
+
+    var options = {
+      width: num(arg.width, 1050),
+      height: num(arg.height, 595),
+      frame: arg.frame !== false,
+      transparent: false,
+      resizable: arg.resizable !== false,
+      show: arg.show !== false,
+      autoHideMenuBar: true,
+      webPreferences: {
+        // TODO(security): 渲染层（note.html / login.html）目前仍依赖 Node 能力，
+        // 这里沿用与主窗口一致的固定配置，不再接受渲染层传入的 webPreferences；
+        // 待渲染层移除对 require 的依赖后再关闭 nodeIntegration。
+        nodeIntegration: true,
+        contextIsolation: false,
+        enableRemoteModule: true
+      }
+    };
+
+    return { pagePath: pagePath, query: query, options: options };
+  }
+
   ipc.on('openUrl', function(event, arg) {
     console.log('openUrl', arg);
 
-    // if (appIcon) {
-    //     appIcon.destroy()
-    // }
-
-    arg.webPreferences = arg.webPreferences === undefined ? {} : arg.webPreferences;
-    arg.webPreferences.nodeIntegration = true;
-    arg.webPreferences.contextIsolation = false;
-    arg.webPreferences.enableRemoteModule = true;
-
-    var html = arg.html;
-    var everWindow = mainWindow;
-    if (arg.icon) {
-        arg.icon = new Tray(__dirname + arg.icon)
+    var target = parseOpenUrlArg(arg);
+    if (!target) {
+      console.error('拒绝打开非白名单页面: ', arg && arg.html);
+      return;
     }
-    var win2 = new BrowserWindow(arg);
-    win2.loadURL('file://' + __dirname + '/' + html);
+
+    var everWindow = mainWindow;
+    var win2 = new BrowserWindow(target.options);
+    win2.loadURL('file://' + target.pagePath + target.query);
     mainWindow = win2;
 
     // remove all events then close it
     removeEvents(everWindow);
     everWindow.close();
 
-    if (html.indexOf('note.html') >= 0) {
+    if (target.pagePath.indexOf('note.html') >= 0) {
       bindEvents(mainWindow)
     }
   });

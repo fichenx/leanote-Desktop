@@ -32,9 +32,9 @@ function log(o) {
 // log("??")
 
 // timeout 0无限等待, 60,000 1分钟
+// 不再全局关闭 TLS 证书校验；https 请求默认校验证书，http 请求不受影响。
 needle.defaults({
-	timeout: 60000,
-	rejectUnauthorized: false
+	timeout: 60000
 });
 
 // 远程数据服务
@@ -96,6 +96,8 @@ var Api = {
 	getUrl: function(url, param) {
 		var url = Evt.leanoteUrl + '/api/' + url;
 		// leanote ssl不能非法
+		// 保留 leanote.com 单独设置超时的逻辑，但所有 https 请求都必须校验证书
+		// （自托管 http 服务不受 rejectUnauthorized 影响，仍可正常使用）。
 		if (url.indexOf('https://leanote.com') == 0) {
 			needle.defaults({
 				timeout: 60000,
@@ -104,7 +106,7 @@ var Api = {
 		} else {
 			needle.defaults({
 				timeout: 60000,
-				rejectUnauthorized: false
+				rejectUnauthorized: true
 			});
 		}
 		var token = User.getToken();
