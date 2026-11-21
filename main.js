@@ -1,8 +1,32 @@
 // var app = require('electron').app;  // Module to control application life.
-const {app, BrowserWindow, crashReporter, Tray, Menu, ipcMain: ipc} = require('electron');
+const {app, BrowserWindow, crashReporter, Tray, Menu, shell, ipcMain: ipc} = require('electron');
 var path = require('path');
 var pdfMain = require('./src/pdf_main');
 var appIcon;
+
+// 安全修复：拦截页面跳转与新窗口，外链只交给系统浏览器打开，
+// 避免 target=_blank 或重定向在应用内打开远程页面（渲染层带 Node 权限）。
+function hardenWindow(win) {
+  if (!win || !win.webContents) {
+    return;
+  }
+  win.webContents.on('will-navigate', function (e, url) {
+    if (url.indexOf('file://') !== 0) {
+      e.preventDefault();
+      if (/^https?:\/\//i.test(url)) {
+        shell.openExternal(url);
+      }
+    }
+  });
+  if (win.webContents.setWindowOpenHandler) {
+    win.webContents.setWindowOpenHandler(function (details) {
+      if (/^https?:\/\//i.test(details.url)) {
+        shell.openExternal(details.url);
+      }
+      return { action: 'deny' };
+    });
+  }
+}
 
 // Report crashes to our server.
 // 安全修复：不再自动上传崩溃转储（可能包含笔记内容等隐私数据），
@@ -219,6 +243,7 @@ function openIt() {
   mainWindow.loadURL('file://' + __dirname + '/note.html');
 
   bindEvents(mainWindow);
+  hardenWindow(mainWindow);
 
   // 前端发来可以关闭了
   ipc.on('quit-app', function(event, arg) {
@@ -294,6 +319,7 @@ function openIt() {
     var everWindow = mainWindow;
     var win2 = new BrowserWindow(target.options);
     win2.loadURL('file://' + target.pagePath + target.query);
+    hardenWindow(win2);
     mainWindow = win2;
 
     // remove all events then close it
