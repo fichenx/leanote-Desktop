@@ -1,6 +1,6 @@
 {
   "name": "leanote-desktop-app-dev-package",
-  "version": "1.0.8",
+  "version": "2.8.0",
   "private": true,
   "devDependencies": {
     "gulp": "^3.9.1",
