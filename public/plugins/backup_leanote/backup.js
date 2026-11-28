@@ -1,0 +1,338 @@
+/**
+ * 全部笔记备份/恢复 (桌面版)
+ * 备份包与服务端 /api/backup 使用同一格式:
+ *   leanote-backup.json  清单
+ *   files/images/*       图片
+ *   files/attachs/*      附件
+ *   html/*.html          通用 HTML
+ *   markdown/*.md        通用 Markdown
+ */
+var AdmZip = require('adm-zip');
+var async = require('async');
+
+var Backup = {
+  safeName: function (s) {
+    s = (s || '').replace(/[\\/:*?"<>|\r\n\t]+/g, '-').replace(/^\s+|\s+$/g, '');
+    if (!s) { s = 'Untitled'; }
+    return s.substring(0, 80);
+  },
+
+  iso: function (t) {
+    if (!t) { return new Date().toISOString(); }
+    var d = new Date(t);
+    if (isNaN(d.getTime())) { d = new Date(); }
+    return d.toISOString();
+  },
+
+  getTargetZip: function (defaultName, callback) {
+    var po = Api.gui.dialog.showSaveDialog(Api.gui.getCurrentWindow(), {
+      defaultPath: Api.getDefaultPath() + Api.commonService.getPathSep() + defaultName,
+      filters: [{ name: 'Leanote Backup', extensions: ['zip'] }]
+    });
+    if (!po || typeof po !== 'object') { return; }
+    po.then(function (re) {
+      if (!re || re.canceled || !re.filePath) { return; }
+      Api.saveLastPath(re.filePath.split(Api.commonService.getPathSep()).slice(0, -1).join(Api.commonService.getPathSep()));
+      callback(re.filePath);
+    });
+  },
+
+  // 收集一篇笔记中的文件
+  collectFiles: function (note, callback) {
+    var me = this;
+    var content = note.Content || '';
+    var files = [];
+    var seen = {};
+    var jobs = [];
+
+    function addJob(fileId, isAttach, title) {
+      if (!fileId || seen[fileId]) { return; }
+      seen[fileId] = true;
+      jobs.push({ fileId: fileId, isAttach: isAttach, title: title || '' });
+    }
+
+    // 图片
+    var imgPrefix = Api.evtService.getImageLocalUrlPrefix();
+    var imgReg = new RegExp('fileId=([0-9a-zA-Z]{24})', 'g');
+    var m;
+    var idx = content.indexOf(imgPrefix);
+    while (idx >= 0) {
+      var seg = content.substring(idx, idx + 80);
+      var mm = /fileId=([0-9a-zA-Z]{24})/.exec(seg);
+      if (mm) { addJob(mm[1], false, ''); }
+      idx = content.indexOf(imgPrefix, idx + imgPrefix.length);
+    }
+    // 附件
+    var atPrefix = Api.evtService.getAttachLocalUrlPrefix();
+    idx = content.indexOf(atPrefix);
+    while (idx >= 0) {
+      var seg2 = content.substring(idx, idx + 80);
+      var mm2 = /fileId=([0-9a-zA-Z]{24})/.exec(seg2);
+      if (mm2) { addJob(mm2[1], true, ''); }
+      idx = content.indexOf(atPrefix, idx + atPrefix.length);
+    }
+    // 笔记附件列表
+    var attachs = note.Attachs || [];
+    for (var i = 0; i < attachs.length; ++i) {
+      if (attachs[i].FileId) {
+        addJob(attachs[i].FileId, true, attachs[i].Title || '');
+      }
+    }
+
+    async.eachSeries(jobs, function (job, cb) {
+      Api.fileService.getImageInfo(job.fileId, function (ok, doc) {
+        if (!doc || !doc.Path) { return cb(); }
+        var b64 = Api.fileService.getFileBase64AndMd5(doc.Path);
+        if (b64) {
+          files.push({
+            kind: job.isAttach ? 'attach' : 'image',
+            fileId: job.fileId,
+            noteId: job.isAttach ? note.NoteId : '',
+            title: doc.Title || job.title,
+            type: doc.Type || '',
+            base64: b64.base64,
+            ext: (doc.Path.match(/\.[a-zA-Z0-9]+$/) || [''])[0]
+          });
+        }
+        cb();
+      });
+    }, function () {
+      callback(files);
+    });
+  },
+
+  exportAll: function () {
+    var me = this;
+    Api.loading.show('正在备份全部笔记...', { hasProgress: true, isLarge: true });
+    Api.loading.setProgress(1);
+    Api.notebookService.getNotebooks(function (notebooks) {
+      if (!notebooks) { Api.loading.hide(); return; }
+      Api.noteService.getNotes('', function (notes) {
+        if (!notes) { notes = []; }
+        Api.noteService.getTrashNotes(function (trashNotes) {
+          if (trashNotes && trashNotes.length) {
+            notes = notes.concat(trashNotes);
+          }
+          exportNotes(notebooks, notes);
+        });
+      });
+    });
+
+    function exportNotes(notebooks, notes) {
+      var manifest = {
+        format: 'leanote-backup',
+        version: 2,
+        app: 'leanote.desktop.app.' + process.platform,
+        exportDate: new Date().toISOString(),
+        userId: Api.userService.getCurActiveUserId ? Api.userService.getCurActiveUserId() : '',
+        username: Api.userService.username || '',
+        email: Api.userService.email || '',
+        notebooks: [],
+        notes: [],
+        files: []
+      };
+      for (var i = 0; i < notebooks.length; ++i) {
+          var nb = notebooks[i];
+          manifest.notebooks.push({
+            notebookId: nb.NotebookId,
+            parentNotebookId: nb.ParentNotebookId || '',
+            title: nb.Title,
+            seq: nb.Seq || 0,
+            isBlog: !!nb.IsBlog,
+            isTrash: !!nb.IsTrash,
+            createdTime: me.iso(nb.CreatedTime),
+            updatedTime: me.iso(nb.UpdatedTime)
+          });
+        }
+
+        var zip = new AdmZip();
+        async.eachSeries(notes, function (note, cb) {
+          me.collectFiles(note, function (files) {
+            var content = note.Content || '';
+            // 内容中的文件链接改成 leanote:// 协议, 保证可跨设备恢复
+            for (var f = 0; f < files.length; ++f) {
+              var file = files[f];
+              content = content.replace(new RegExp(Api.evtService.getImageLocalUrlPrefix().replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + '\\?fileId=' + file.fileId, 'g'), 'leanote://file/getImage?fileId=' + file.fileId);
+              content = content.replace(new RegExp(Api.evtService.getAttachLocalUrlPrefix().replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + '\\?fileId=' + file.fileId, 'g'), 'leanote://file/getAttach?fileId=' + file.fileId);
+            }
+            manifest.notes.push({
+              noteId: note.NoteId,
+              notebookId: note.NotebookId,
+              title: note.Title,
+              tags: note.Tags || [],
+              isMarkdown: !!note.IsMarkdown,
+              isBlog: !!note.IsBlog,
+              isTrash: !!note.IsTrash,
+              content: content,
+              createdTime: me.iso(note.CreatedTime),
+              updatedTime: me.iso(note.UpdatedTime)
+            });
+            for (var k = 0; k < files.length; ++k) {
+              var file2 = files[k];
+              var zipPath = 'files/' + (file2.kind === 'attach' ? 'attachs/' : 'images/') + file2.fileId + file2.ext;
+              try {
+                zip.addFile(zipPath, new Buffer(file2.base64, 'base64'));
+                manifest.files.push({
+                  kind: file2.kind,
+                  fileId: file2.fileId,
+                  noteId: file2.noteId,
+                  title: file2.title,
+                  type: file2.type,
+                  zipPath: zipPath,
+                  createdTime: new Date().toISOString()
+                });
+              } catch (e) {}
+            }
+            // 通用格式
+            var base = me.safeName(note.Title) + '-' + note.NoteId;
+            try {
+              if (note.IsMarkdown) {
+                zip.addFile('markdown/' + base + '.md', new Buffer(content, 'utf8'));
+              } else {
+                var html = '<!DOCTYPE html><html><head><meta charset="utf-8"><title>' + (note.Title || '') + '</title></head><body>' + content + '</body></html>';
+                zip.addFile('html/' + base + '.html', new Buffer(html, 'utf8'));
+              }
+            } catch (e) {}
+            cb();
+          });
+        }, function () {
+          zip.addFile('leanote-backup.json', new Buffer(JSON.stringify(manifest, null, 2), 'utf8'));
+          me.getTargetZip('leanote-backup-' + new Date().toISOString().replace(/[:T]/g, '-').substring(0, 19) + '.zip', function (target) {
+            try {
+              zip.writeZip(target);
+              Api.loading.hide();
+              Notify.show({ title: 'Info', body: '备份完成: ' + target });
+            } catch (e) {
+              Api.loading.hide();
+              alert('备份失败: ' + e.message);
+            }
+          });
+          Api.loading.hide();
+        });
+    }
+  },
+
+  importAll: function () {
+    var me = this;
+    var po = Api.gui.dialog.showOpenDialog(Api.gui.getCurrentWindow(), {
+      properties: ['openFile'],
+      filters: [{ name: 'Leanote Backup', extensions: ['zip'] }]
+    });
+    if (!po || typeof po !== 'object') { return; }
+    po.then(function (re) {
+      if (!re || re.canceled || !re.filePaths || re.filePaths.length < 1) { return; }
+      var zip;
+      try {
+        zip = new AdmZip(re.filePaths[0]);
+        var entry = zip.getEntry('leanote-backup.json');
+        if (!entry) { alert('不是有效的 Leanote 备份包'); return; }
+        var manifest = JSON.parse(zip.readAsText(entry));
+        if (manifest.format !== 'leanote-backup') { alert('不是有效的 Leanote 备份包'); return; }
+      } catch (e) {
+        alert('读取备份包失败: ' + e.message);
+        return;
+      }
+
+      Api.loading.show('正在恢复全部笔记...', { hasProgress: true, isLarge: true });
+      Api.loading.setProgress(1);
+
+      // 1. 笔记本
+      var old2new = {};
+      var pending = (manifest.notebooks || []).slice();
+      function createNotebooks(done) {
+        var next = [];
+        var progress = false;
+        async.eachSeries(pending, function (nb, cb) {
+          if (nb.parentNotebookId && !old2new[nb.parentNotebookId]) {
+            next.push(nb);
+            return cb();
+          }
+          var newId = Api.commonService.objectId();
+          var parent = nb.parentNotebookId ? old2new[nb.parentNotebookId] : '';
+          Api.notebookService.addNotebook(newId, nb.title || 'Imported', parent, function (doc) {
+            if (doc) { old2new[nb.notebookId] = newId; }
+            cb();
+          });
+        }, function () {
+          pending = next;
+          if (pending.length === 0) { return done(); }
+          createNotebooks(done);
+        });
+      }
+
+      createNotebooks(function () {
+        // 2. 默认笔记本
+        var defaultNotebookId = '';
+        for (var k in old2new) { defaultNotebookId = old2new[k]; break; }
+        var notes = manifest.notes || [];
+        var files = manifest.files || [];
+        var fileMap = {};
+        for (var i = 0; i < files.length; ++i) { fileMap[files[i].fileId] = files[i]; }
+
+        var importService = nodeRequire('./public/plugins/import_leanote/import');
+        var n = 0;
+        async.eachSeries(notes, function (bn, cb) {
+          var notebookId = old2new[bn.notebookId] || defaultNotebookId;
+          var noteFiles = [];
+          var content = bn.content || '';
+          // 找出内容中引用的文件, 从 zip 读 base64
+          var re = /leanote:\/\/file\/get(Image|Attach)\?fileId=([0-9a-zA-Z]{24})/g;
+          var m;
+          var used = {};
+          while ((m = re.exec(content)) !== null) {
+            var fid = m[2];
+            if (used[fid] || !fileMap[fid] || !fileMap[fid].zipPath) { continue; }
+            used[fid] = true;
+            var zf = zip.getEntry(fileMap[fid].zipPath);
+            if (!zf) { continue; }
+            noteFiles.push({
+              fileId: fid,
+              base64: zip.readFile(zf).toString('base64'),
+              md5: '',
+              type: (fileMap[fid].type || ''),
+              title: fileMap[fid].title || '',
+              isAttach: m[1] === 'Attach',
+              createdTime: bn.createdTime
+            });
+          }
+          // 附件列表中但正文未引用的也带上
+          for (var j = 0; j < files.length; ++j) {
+            if (files[j].kind === 'attach' && files[j].noteId === bn.noteId && !used[files[j].fileId] && files[j].zipPath) {
+              var zf2 = zip.getEntry(files[j].zipPath);
+              if (zf2) {
+                used[files[j].fileId] = true;
+                noteFiles.push({
+                  fileId: files[j].fileId,
+                  base64: zip.readFile(zf2).toString('base64'),
+                  md5: '',
+                  type: files[j].type || '',
+                  title: files[j].title || '',
+                  isAttach: true,
+                  createdTime: bn.createdTime
+                });
+              }
+            }
+          }
+          importService.parseNote(notebookId, {
+            title: bn.title,
+            content: content,
+            tags: bn.tags || [],
+            isMarkdown: bn.isMarkdown,
+            createdTime: bn.createdTime,
+            updatedTime: bn.updatedTime,
+            files: noteFiles
+          }, function (note) {
+            if (note) { n++; }
+            Api.loading.setProgressRate(n + '/' + notes.length);
+            cb();
+          }, { preserveFormat: true });
+        }, function () {
+          Api.loading.hide();
+          Notify.show({ title: 'Info', body: '恢复完成, 共 ' + n + ' 篇笔记' });
+        });
+      });
+    });
+  }
+};
+
+module.exports = Backup;

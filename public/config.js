@@ -8,6 +8,7 @@ var Config = {
         "export_html",
         "export_leanote",
         "export_evernote",
+        "backup_leanote",
         "langs",
         "accounts"
     ],

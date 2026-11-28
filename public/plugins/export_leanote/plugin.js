@@ -140,6 +140,13 @@ define(function() {
 		
 		render: function(note, callback) {
 			var me = this;
+			var called = false;
+			var safeCb = function(content) {
+				if (called) { return; }
+				called = true;
+				callback(content);
+			};
+			try {
 			var appVersion = Api.getCurVersion() || {version: 'unknown'};
 			var info = {
 				exportDate: me.getLeanoteTime(),
@@ -174,28 +181,16 @@ define(function() {
 					files: filesArr 
 				};
 				info.notes.push(noteInfo);
-				callback(JSON.stringify(info, null, 2));
-				/*
-				enml.ENMLOfHTML(content, function(err, ENML) {
-					if (err) {
-						info.content = content;
-					}
-					else {
-						info.content = ENML;
-					}
-
-					if (note.IsMarkdown) {
-						info.content = '<pre>' + info.content + '</pre>';
-					}
-
-					callback(me.renderTpl(tpl, info, keys));
-				});
-				*/
+				safeCb(JSON.stringify(info, null, 2));
 			});
+			} catch (e) {
+				console.error('export render error', e);
+				safeCb(JSON.stringify({exportDate: me.getLeanoteTime(), notes: []}, null, 2));
+			}
 		},
 
 		findAllImages: function (note) {
-			var content = note.Content;
+			var content = note.Content || '';
 			var allMatchs = [];
 
 			// markdown下
@@ -239,7 +234,7 @@ define(function() {
 		},
 
 		findAllAttachs: function (note) {
-			var content = note.Content;
+			var content = note.Content || '';
 
 			var allMatchs = [];
 			// markdown下
@@ -287,10 +282,32 @@ define(function() {
 			return allMatchs;
 		},
 
+		// 导出时缓存已读取的文件 base64, 避免冲突笔记重复读取大文件导致卡死
+		_base64Cache: {},
+
+		getFileBase64Cached: function(filePath) {
+			var me = this;
+			if (!filePath) {
+				return '';
+			}
+			if (me._base64Cache.hasOwnProperty(filePath)) {
+				return me._base64Cache[filePath];
+			}
+			var ret = Api.fileService.getFileBase64AndMd5(filePath);
+			me._base64Cache[filePath] = ret;
+			return ret;
+		},
+
 		fixFiles: function (note, callback) {
 			var me = this;
 
-			var content = note.Content;
+			var content = note && note.Content ? note.Content : '';
+			var done = false;
+			var finish = function(c, f) {
+				if (done) { return; }
+				done = true;
+				callback(c, f);
+			};
 			
 			var allImages = me.findAllImages(note) || [];
 			var allAttachs = me.findAllAttachs(note) || [];
@@ -298,7 +315,7 @@ define(function() {
 			var allMatchs = allImages.concat(allAttachs);
 
 			if (allMatchs.length == 0) {
-				callback(content, []);
+				finish(content, []);
 				return;
 			}
 
@@ -345,7 +362,7 @@ define(function() {
 			var attachs = note.Attachs || [];
 			for (var i = 0; i < attachs.length; ++i) {
 				var attach = attachs[i];
-				var base64AndMd5 = Api.fileService.getFileBase64AndMd5(attach.Path);
+				var base64AndMd5 = me.getFileBase64Cached(attach.Path);
 				if (base64AndMd5) {
 					files[attach.FileId] = {
 						base64: base64AndMd5.base64,
@@ -369,27 +386,32 @@ define(function() {
 
 			    Api.fileService.getImageInfo(fileId, function(err, doc) {
 					fileIdFixed[fileId] = true;
-					if(doc) {
-						var base64AndMd5 = Api.fileService.getFileBase64AndMd5(doc.Path);
-						if (base64AndMd5) {
-							files[doc.FileId] = {
-								base64: base64AndMd5.base64,
-								md5: base64AndMd5.md5,
-								type: doc.Type,
-								title: doc.Title,
-								createdTime: me.getLeanoteTime(doc.UpdatedTime || doc.CreatedTime),
+					try {
+						if(doc) {
+							var base64AndMd5 = me.getFileBase64Cached(doc.Path);
+							if (base64AndMd5) {
+								files[doc.FileId] = {
+									base64: base64AndMd5.base64,
+									md5: base64AndMd5.md5,
+									type: doc.Type,
+									title: doc.Title,
+									createdTime: me.getLeanoteTime(doc.UpdatedTime || doc.CreatedTime),
+								}
 							}
 						}
-						cb();
+					} catch(e) {
+						console.error('export file error', e);
 					}
-					else {
-						cb();
-					}
+					cb();
 				});
 
 			}, function () {
-				replaceContent();
-				callback(content, files);
+				try {
+					replaceContent();
+				} catch(e) {
+					console.error('export replace content error', e);
+				}
+				finish(content, files);
 			});
 		},
 
@@ -444,6 +466,7 @@ define(function() {
 			if (!notebookId) {
 				return;
 			}
+			me._base64Cache = {};
 			me.getTargetPath(function(targetPath) {
 				if (!targetPath) {
 					return;
@@ -500,6 +523,7 @@ define(function() {
 			if (!noteIds || noteIds.length == 0) {
 				return;
 			}
+			me._base64Cache = {};
 			me.getTargetPath(function(targetPath) {
 				if (!targetPath) {
 					return;
@@ -545,6 +569,7 @@ define(function() {
 		_exportLeanote: function(note, path, callback, i, total) {
 			var me = this;
 			if(!note) {
+				callback();
 				return;
 			}
 
@@ -552,6 +577,21 @@ define(function() {
 				callback();
 				return;
 			}
+
+			// 每篇笔记最多 30 秒, 冲突笔记内容缺失/附件丢失时也不会卡住整个导出
+			var finished = false;
+			var timer = setTimeout(function () {
+				if (finished) { return; }
+				finished = true;
+				console.warn('export note timeout: ' + (note.Title || note.NoteId));
+				callback();
+			}, 30000);
+			var done = function () {
+				if (finished) { return; }
+				finished = true;
+				clearTimeout(timer);
+				callback();
+			};
 
 			setTimeout(function () {
 				Api.loading.setMsg(Api.getMsg('plugin.export_leanote.Exporting: ') + (note.Title || getMsg('Untitled')));
@@ -569,13 +609,43 @@ define(function() {
 			var nameNotExt = pathInfo.nameNotExt;
 			pathInfo.nameNotExtRaw = pathInfo.nameNotExt;
 
-			// 得到可用文件的绝对路径
-			me.getExportedFilePath(pathInfo, 1, function(absLeanoteFilePath) {
-				me.render(note, function (content) {
-					Api.commonService.writeFile(absLeanoteFilePath, content);
-					callback();
+			var writeNote = function () {
+				// 得到可用文件的绝对路径
+				me.getExportedFilePath(pathInfo, 1, function(absLeanoteFilePath) {
+					me.render(note, function (content) {
+						try {
+							Api.commonService.writeFile(absLeanoteFilePath, content);
+						} catch (e) {
+							console.error('write export file error', e);
+						}
+						done();
+					});
 				});
-			});
+			};
+
+			// 冲突笔记/刚同步笔记可能没有正文, 先补拉一次, 最多等 8 秒
+			if (!note.Content && note.ServerNoteId && Api.noteService && Api.noteService.getNoteContent) {
+				var got = false;
+				var t = setTimeout(function () {
+					if (got) { return; }
+					got = true;
+					writeNote();
+				}, 8000);
+				try {
+					Api.noteService.getNoteContent(note.NoteId, function (nc) {
+						if (got) { return; }
+						got = true;
+						clearTimeout(t);
+						if (nc && nc.Content) { note.Content = nc.Content; }
+						writeNote();
+					});
+				} catch (e) {
+					clearTimeout(t);
+					if (!got) { got = true; writeNote(); }
+				}
+			} else {
+				writeNote();
+			}
 		},
 
 		// 打开前要执行的

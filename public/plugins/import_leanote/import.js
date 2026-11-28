@@ -218,8 +218,10 @@ var Import = {
   },
 
   // 解析笔记
-  parseNote: function (notebookId, note, callback) {
+  // options.preserveFormat = true 时保留原始 HTML(样式/字体), 用于全量备份恢复
+  parseNote: function (notebookId, note, callback, options) {
     var me = this;
+    var preserveFormat = !!(options && options.preserveFormat);
     // 先把files保存到本地
     var files = note.files || [];
     if (Api.commonService.isEmpty(files)) {
@@ -249,7 +251,7 @@ var Import = {
         // 添加到数据库中
         var jsonNote = {
           Title: note.title,
-          Content: me.fixContent(note.content),
+          Content: preserveFormat ? note.content : me.fixContent(note.content),
           Tags: note.tags || [],
           CreatedTime: me.parseLeanoteTime(note.createdTime),
           UpdatedTime: me.parseLeanoteTime(note.updatedTime),
