@@ -47,15 +47,28 @@ var Api = {
         }
     },
 
-    getConfigFilePath: function() {
-        var me = this;
-        return me.evtService.getProjectBasePath() + '/public/config.js';
+    // 安装目录只读, 配置写到用户数据目录
+    getUserConfigFilePath: function() {
+        var appData;
+        try {
+            appData = require('@electron/remote').app.getPath('appData');
+        } catch (e) {
+            appData = process.env.APPDATA || '';
+        }
+        return appData + '/leanote/config.json';
     },
     writeConfig: function(config) {
         var me = this;
-        var fileData = "var Config = " + JSON.stringify(config, null, 4) + ';';
-        var ok = me.commonService.writeFile(me.getConfigFilePath(), fileData);
-        return ok;
+        try {
+            var file = me.getUserConfigFilePath();
+            var dir = file.substring(0, file.lastIndexOf('/'));
+            try { me.NodeFs.mkdirSync(dir, { recursive: true }); } catch (e) {}
+            me.NodeFs.writeFileSync(file, JSON.stringify(config, null, 4), 'utf8');
+            return true;
+        } catch (e) {
+            console.error('writeConfig error', e);
+            return false;
+        }
     },
 
     // data = {'en-us': {}, 'zh-cn' {}};

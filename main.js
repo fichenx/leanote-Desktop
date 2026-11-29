@@ -3,6 +3,8 @@ const {app, BrowserWindow, crashReporter, Tray, Menu, shell, ipcMain: ipc} = req
 var path = require('path');
 var pdfMain = require('./src/pdf_main');
 var appIcon;
+// 所有窗口共用同一个应用图标, 否则新开的登录/子窗口会退回 Electron 默认图标
+var APP_ICON = path.join(__dirname, 'public/images/ico/app.ico');
 
 // 安全修复：拦截页面跳转与新窗口，外链只交给系统浏览器打开，
 // 避免 target=_blank 或重定向在应用内打开远程页面（渲染层带 Node 权限）。
@@ -39,6 +41,13 @@ crashReporter.start({
 });
 
 require('@electron/remote/main').initialize()
+
+// 固定 userData 目录, 避免安装包显示名变化后用户数据(会话/缓存)被迁移丢失
+try {
+  app.setPath('userData', path.join(app.getPath('appData'), 'Leanote-Desktop'));
+} catch (e) {
+  console.error('setPath userData error', e);
+}
 
 // Keep a global reference of the window object, if you don't, the window will
 // be closed automatically when the javascript object is GCed.
@@ -234,7 +243,7 @@ function openIt() {
       frame: process.platform != 'darwin',
       transparent: false,
       autoHideMenuBar: true,
-      icon: path.join(__dirname, 'public/images/ico/app.ico'),
+      icon: APP_ICON,
       webPreferences: {
         nodeIntegration: true,
         contextIsolation: false, // https://github.com/electron/electron/issues/27961
@@ -300,6 +309,7 @@ function openIt() {
       resizable: arg.resizable !== false,
       show: arg.show !== false,
       autoHideMenuBar: true,
+      icon: APP_ICON,
       webPreferences: {
         // TODO(security): 渲染层（note.html / login.html）目前仍依赖 Node 能力，
         // 这里沿用与主窗口一致的固定配置，不再接受渲染层传入的 webPreferences；
