@@ -29,12 +29,12 @@ var Backup = {
       defaultPath: Api.getDefaultPath() + Api.commonService.getPathSep() + defaultName,
       filters: [{ name: 'Leanote Backup', extensions: ['zip'] }]
     });
-    if (!po || typeof po !== 'object') { return; }
+    if (!po || typeof po !== 'object') { callback(null); return; }
     po.then(function (re) {
-      if (!re || re.canceled || !re.filePath) { return; }
+      if (!re || re.canceled || !re.filePath) { callback(null); return; }
       Api.saveLastPath(re.filePath.split(Api.commonService.getPathSep()).slice(0, -1).join(Api.commonService.getPathSep()));
       callback(re.filePath);
-    });
+    }, function () { callback(null); });
   },
 
   // 收集一篇笔记中的文件
@@ -80,22 +80,30 @@ var Backup = {
     }
 
     async.eachSeries(jobs, function (job, cb) {
-      Api.fileService.getImageInfo(job.fileId, function (ok, doc) {
-        if (!doc || !doc.Path) { return cb(); }
-        var b64 = Api.fileService.getFileBase64AndMd5(doc.Path);
-        if (b64) {
-          files.push({
-            kind: job.isAttach ? 'attach' : 'image',
-            fileId: job.fileId,
-            noteId: job.isAttach ? note.NoteId : '',
-            title: doc.Title || job.title,
-            type: doc.Type || '',
-            base64: b64.base64,
-            ext: (doc.Path.match(/\.[a-zA-Z0-9]+$/) || [''])[0]
-          });
-        }
+      // 附件与图片分属不同库, 必须分别查询, 否则附件会被静默丢失
+      var lookup = job.isAttach ? Api.fileService.getAttachInfo : Api.fileService.getImageInfo;
+      if (!lookup) { return cb(); }
+      try {
+        lookup.call(Api.fileService, job.fileId, function (ok, doc) {
+          if (!doc || !doc.Path) { return cb(); }
+          var b64 = Api.fileService.getFileBase64AndMd5(doc.Path);
+          if (b64) {
+            files.push({
+              kind: job.isAttach ? 'attach' : 'image',
+              fileId: job.fileId,
+              noteId: job.isAttach ? note.NoteId : '',
+              title: doc.Title || job.title,
+              type: doc.Type || '',
+              base64: b64.base64,
+              ext: (doc.Path.match(/\.[a-zA-Z0-9]+$/) || [''])[0]
+            });
+          }
+          cb();
+        });
+      } catch (e) {
+        console.error('collectFiles lookup error', job.fileId, e);
         cb();
-      });
+      }
     }, function () {
       callback(files);
     });
@@ -107,13 +115,15 @@ var Backup = {
     Api.loading.setProgress(1);
     Api.notebookService.getNotebooks(function (notebooks) {
       if (!notebooks) { Api.loading.hide(); return; }
+      Api.loading.setMsg('正在收集笔记本结构...');
       Api.noteService.getNotes('', function (notes) {
         if (!notes) { notes = []; }
         Api.noteService.getTrashNotes(function (trashNotes) {
           if (trashNotes && trashNotes.length) {
             notes = notes.concat(trashNotes);
           }
-          exportNotes(notebooks, notes);
+          try { exportNotes(notebooks, notes); }
+          catch (e) { Api.loading.hide(); alert('备份失败: ' + e.message); }
         });
       });
     });
@@ -146,8 +156,13 @@ var Backup = {
         }
 
         var zip = new AdmZip();
+        var total = notes.length;
+        var idx = 0;
+        Api.loading.setMsg('正在备份笔记 (0/' + total + ')');
+        Api.loading.setProgressRate('0/' + total);
         async.eachSeries(notes, function (note, cb) {
           me.collectFiles(note, function (files) {
+            try {
             var content = note.Content || '';
             // 内容中的文件链接改成 leanote:// 协议, 保证可跨设备恢复
             for (var f = 0; f < files.length; ++f) {
@@ -193,21 +208,35 @@ var Backup = {
                 zip.addFile('html/' + base + '.html', new Buffer(html, 'utf8'));
               }
             } catch (e) {}
+            } catch (e) {
+              console.error('backup note error', note && note.NoteId, e);
+            }
+            idx++;
+            Api.loading.setMsg('正在备份笔记 (' + idx + '/' + total + '): ' + ((note && note.Title) || ''));
+            Api.loading.setProgressRate(idx + '/' + total);
+            Api.loading.setProgress(total > 0 ? Math.round(100 * idx / total) : 100);
             cb();
           });
         }, function () {
-          zip.addFile('leanote-backup.json', new Buffer(JSON.stringify(manifest, null, 2), 'utf8'));
-          me.getTargetZip('leanote-backup-' + new Date().toISOString().replace(/[:T]/g, '-').substring(0, 19) + '.zip', function (target) {
-            try {
-              zip.writeZip(target);
-              Api.loading.hide();
-              Notify.show({ title: 'Info', body: '备份完成: ' + target });
-            } catch (e) {
-              Api.loading.hide();
-              alert('备份失败: ' + e.message);
-            }
-          });
-          Api.loading.hide();
+          try {
+            Api.loading.setMsg('正在写入备份文件, 请稍候...');
+            Api.loading.setProgress(100);
+            zip.addFile('leanote-backup.json', new Buffer(JSON.stringify(manifest, null, 2), 'utf8'));
+            me.getTargetZip('leanote-backup-' + new Date().toISOString().replace(/[:T]/g, '-').substring(0, 19) + '.zip', function (target) {
+              try {
+                if (!target) { Api.loading.hide(); return; }
+                zip.writeZip(target);
+                Api.loading.hide();
+                Notify.show({ title: 'Info', body: '备份完成: ' + target });
+              } catch (e) {
+                Api.loading.hide();
+                alert('备份失败: ' + e.message);
+              }
+            });
+          } catch (e) {
+            Api.loading.hide();
+            alert('备份失败: ' + e.message);
+          }
         });
     }
   },
@@ -235,6 +264,8 @@ var Backup = {
 
       Api.loading.show('正在恢复全部笔记...', { hasProgress: true, isLarge: true });
       Api.loading.setProgress(1);
+      Api.loading.setMsg('正在创建笔记本结构...');
+      Api.loading.setProgressRate('0/' + ((manifest.notes || []).length));
 
       // 1. 笔记本
       var old2new = {};
@@ -261,6 +292,7 @@ var Backup = {
       }
 
       createNotebooks(function () {
+        Api.loading.setMsg('正在恢复笔记 (0/' + ((manifest.notes || []).length) + ')');
         // 2. 默认笔记本
         var defaultNotebookId = '';
         for (var k in old2new) { defaultNotebookId = old2new[k]; break; }
@@ -323,7 +355,9 @@ var Backup = {
             files: noteFiles
           }, function (note) {
             if (note) { n++; }
+            Api.loading.setMsg('正在恢复笔记 (' + n + '/' + notes.length + '): ' + (bn.title || ''));
             Api.loading.setProgressRate(n + '/' + notes.length);
+            Api.loading.setProgress(notes.length > 0 ? Math.round(100 * n / notes.length) : 100);
             cb();
           }, { preserveFormat: true });
         }, function () {

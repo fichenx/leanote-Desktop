@@ -224,11 +224,12 @@ function openIt() {
 
   // Create the browser window.
   mainWindow = new BrowserWindow({
-      width: 1050, 
-      height: 595, 
-      frame: process.platform != 'darwin', 
+      width: 1050,
+      height: 595,
+      frame: process.platform != 'darwin',
       transparent: false,
       autoHideMenuBar: true,
+      icon: require('path').join(__dirname, 'build/icon.ico'),
       webPreferences: {
         nodeIntegration: true,
         contextIsolation: false, // https://github.com/electron/electron/issues/27961
