@@ -215,6 +215,11 @@ function bindEvents (win) {
 }
 
 function openIt() {
+  // Windows 任务栏图标/分组依赖 AppUserModelID, 必须与 electron-builder 的 appId 一致
+  if (process.platform === 'win32') {
+    app.setAppUserModelId('com.leanote.desktop');
+  }
+
   // 数据库
   DB.init();
 
@@ -229,7 +234,7 @@ function openIt() {
       frame: process.platform != 'darwin',
       transparent: false,
       autoHideMenuBar: true,
-      icon: require('path').join(__dirname, 'build/icon.ico'),
+      icon: path.join(__dirname, 'public/images/ico/app.ico'),
       webPreferences: {
         nodeIntegration: true,
         contextIsolation: false, // https://github.com/electron/electron/issues/27961
