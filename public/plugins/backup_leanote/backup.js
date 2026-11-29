@@ -37,6 +37,40 @@ var Backup = {
     }, function () { callback(null); });
   },
 
+  getTargetLeanote: function (defaultName, callback) {
+    var po = Api.gui.dialog.showSaveDialog(Api.gui.getCurrentWindow(), {
+      defaultPath: Api.getDefaultPath() + Api.commonService.getPathSep() + defaultName,
+      filters: [{ name: 'Leanote', extensions: ['leanote'] }]
+    });
+    if (!po || typeof po !== 'object') { callback(null); return; }
+    po.then(function (re) {
+      if (!re || re.canceled || !re.filePath) { callback(null); return; }
+      Api.saveLastPath(re.filePath.split(Api.commonService.getPathSep()).slice(0, -1).join(Api.commonService.getPathSep()));
+      callback(re.filePath);
+    }, function () { callback(null); });
+  },
+
+  // 与移动端一致的时间格式 yyyy-MM-dd HH:mm:ss
+  lnTime: function (t) {
+    var d = t ? new Date(t) : new Date();
+    if (isNaN(d.getTime())) { d = new Date(); }
+    function p(n) { return n < 10 ? '0' + n : '' + n; }
+    return d.getFullYear() + '-' + p(d.getMonth() + 1) + '-' + p(d.getDate()) + ' ' +
+      p(d.getHours()) + ':' + p(d.getMinutes()) + ':' + p(d.getSeconds());
+  },
+
+  // .leanote 中的 type 为扩展名(不带点), 与移动端一致; 缺失时按 MIME 推断
+  leanoteFileType: function (ext, mime) {
+    var t = (ext || '').replace(/^\./, '').toLowerCase();
+    if (t) { return t; }
+    var map = {
+      'image/jpeg': 'jpg', 'image/jpg': 'jpg', 'image/png': 'png',
+      'image/gif': 'gif', 'image/webp': 'webp', 'image/bmp': 'bmp',
+      'image/svg+xml': 'svg'
+    };
+    return map[(mime || '').toLowerCase()] || 'png';
+  },
+
   // 收集一篇笔记中的文件
   collectFiles: function (note, callback) {
     var me = this;
@@ -366,6 +400,156 @@ var Backup = {
         });
       });
     });
+  },
+
+  // 导出全部笔记为单个 .leanote 文件 (与移动端/网页版互通)
+  exportLeanoteAll: function () {
+    var me = this;
+    Api.loading.show('正在导出全部笔记 (.leanote)...', { hasProgress: true, isLarge: true });
+    Api.loading.setProgress(1);
+    Api.loading.setProgressRate('0/0');
+
+    Api.noteService.getNotes('', function (notes) {
+      if (!notes) { notes = []; }
+      var total = notes.length;
+      var doc = {
+        exportDate: me.lnTime(),
+        app: 'leanote.desktop.app.' + process.platform,
+        apiVersion: '0.1',
+        notes: []
+      };
+      var i = 0;
+      Api.loading.setMsg('正在导出笔记 (0/' + total + ')');
+      Api.loading.setProgressRate('0/' + total);
+
+      async.eachSeries(notes, function (note, cb) {
+        me.collectFiles(note, function (files) {
+          try {
+            var content = note.Content || '';
+            var fileArr = [];
+            for (var f = 0; f < files.length; ++f) {
+              var file = files[f];
+              var isAttach = file.kind === 'attach';
+              // 正文中的本地链接改写为 leanote:// 协议
+              content = content.split(Api.evtService.getImageLocalUrlPrefix() + '?fileId=' + file.fileId)
+                .join('leanote://file/getImage?fileId=' + file.fileId);
+              content = content.split(Api.evtService.getAttachLocalUrlPrefix() + '?fileId=' + file.fileId)
+                .join('leanote://file/getAttach?fileId=' + file.fileId);
+              if (isAttach) {
+                content = content.split('leanote://file/getImage?fileId=' + file.fileId)
+                  .join('leanote://file/getAttach?fileId=' + file.fileId);
+              }
+              fileArr.push({
+                fileId: file.fileId,
+                base64: file.base64,
+                md5: '',
+                type: me.leanoteFileType(file.ext, file.type),
+                title: file.title,
+                isAttach: isAttach,
+                createdTime: me.lnTime(note.CreatedTime)
+              });
+            }
+            doc.notes.push({
+              title: note.Title || '',
+              content: content,
+              tags: note.Tags || [],
+              isMarkdown: !!note.IsMarkdown,
+              createdTime: me.lnTime(note.CreatedTime),
+              updatedTime: me.lnTime(note.UpdatedTime),
+              files: fileArr
+            });
+          } catch (e) {
+            console.error('export leanote note error', note && note.NoteId, e);
+          }
+          i++;
+          Api.loading.setMsg('正在导出笔记 (' + i + '/' + total + '): ' + ((note && note.Title) || ''));
+          Api.loading.setProgressRate(i + '/' + total);
+          Api.loading.setProgress(total > 0 ? Math.round(100 * i / total) : 100);
+          cb();
+        });
+      }, function () {
+        try {
+          Api.loading.setMsg('正在写入 .leanote 文件, 请稍候...');
+          Api.loading.setProgress(100);
+          var name = 'leanote-notes-' + new Date().toISOString().replace(/[:T]/g, '-').substring(0, 19) + '.leanote';
+          me.getTargetLeanote(name, function (target) {
+            if (!target) { Api.loading.hide(); return; }
+            try {
+              Api.commonService.writeFile(target, JSON.stringify(doc, null, 2));
+              Api.loading.hide();
+              Notify.show({ title: 'Info', body: '导出完成, 共 ' + doc.notes.length + ' 篇笔记: ' + target });
+            } catch (e) {
+              Api.loading.hide();
+              alert('导出失败: ' + e.message);
+            }
+          });
+        } catch (e) {
+          Api.loading.hide();
+          alert('导出失败: ' + e.message);
+        }
+      });
+    });
+  },
+
+  // 导入单个 .leanote 文件中的全部笔记 (新建 "Leanote 导入" 笔记本)
+  importLeanoteAll: function () {
+    var me = this;
+    var po = Api.gui.dialog.showOpenDialog(Api.gui.getCurrentWindow(), {
+      properties: ['openFile', 'multiSelections'],
+      filters: [{ name: 'Leanote', extensions: ['leanote'] }]
+    });
+    if (!po || typeof po !== 'object') { return; }
+    po.then(function (re) {
+      if (!re || re.canceled || !re.filePaths || re.filePaths.length < 1) { return; }
+      var docs = [];
+      for (var f = 0; f < re.filePaths.length; ++f) {
+        try {
+          var json = JSON.parse(Api.NodeFs.readFileSync(re.filePaths[f]));
+          if (json && json.notes && json.notes.length) {
+            docs.push(json.notes);
+          }
+        } catch (e) {
+          alert('读取失败: ' + re.filePaths[f] + '\n' + e.message);
+        }
+      }
+      var notes = [];
+      for (var d = 0; d < docs.length; ++d) {
+        notes = notes.concat(docs[d]);
+      }
+      if (!notes.length) { alert('没有可导入的笔记'); return; }
+
+      Api.loading.show('正在导入全部笔记 (.leanote)...', { hasProgress: true, isLarge: true });
+      Api.loading.setProgress(1);
+      Api.loading.setMsg('正在创建笔记本...');
+      Api.loading.setProgressRate('0/' + notes.length);
+
+      Api.notebookService.addNotebook(Api.commonService.objectId(), 'Leanote 导入', '', function (nb) {
+        if (!nb || !nb.NotebookId) {
+          Api.loading.hide();
+          alert('创建笔记本失败');
+          return;
+        }
+        var importService = nodeRequire('./public/plugins/import_leanote/import');
+        var n = 0;
+        async.eachSeries(notes, function (note, cb) {
+          importService.parseNote(nb.NotebookId, note, function (inserted) {
+            if (inserted) {
+              n++;
+              try {
+                if (typeof Note !== 'undefined' && Note.addSync) { Note.addSync([inserted]); }
+              } catch (e) {}
+            }
+            Api.loading.setMsg('正在导入笔记 (' + n + '/' + notes.length + '): ' + (note.title || ''));
+            Api.loading.setProgressRate(n + '/' + notes.length);
+            Api.loading.setProgress(notes.length > 0 ? Math.round(100 * n / notes.length) : 100);
+            cb();
+          });
+        }, function () {
+          Api.loading.hide();
+          Notify.show({ title: 'Info', body: '导入完成, 共 ' + n + ' 篇笔记' });
+        });
+      });
+    }, function (err) { alert(err); });
   }
 };
 
