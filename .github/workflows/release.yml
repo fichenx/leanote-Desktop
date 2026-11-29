@@ -21,6 +21,9 @@ jobs:
       - name: Install dependencies
         run: npm install --no-audit --no-fund
 
+      - name: Build theme CSS from less
+        run: npm run build:css
+
       - name: Build Windows installers
         run: npm run dist
         env:
