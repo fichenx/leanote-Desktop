@@ -1,10 +1,28 @@
 // var app = require('electron').app;  // Module to control application life.
-const {app, BrowserWindow, crashReporter, Tray, Menu, shell, ipcMain: ipc} = require('electron');
+const {app, BrowserWindow, crashReporter, Tray, Menu, shell, ipcMain: ipc, nativeImage} = require('electron');
+var fs = require('fs');
 var path = require('path');
 var pdfMain = require('./src/pdf_main');
 var appIcon;
+
+// 通过 fs 读取再解码成 NativeImage。
+// 注意：打包后资源在 app.asar 内，而图标等原生接口无法直接读取 asar 路径，
+// 传路径会静默失败并回退成 Electron 默认图标（任务栏显示原子图标就是这个原因）。
+function loadNativeIcon(relPath) {
+  try {
+    var img = nativeImage.createFromBuffer(fs.readFileSync(path.join(__dirname, relPath)));
+    if (img && !img.isEmpty()) {
+      return img;
+    }
+  } catch (e) {
+    console.error('load icon failed: ' + relPath, e);
+  }
+  return null;
+}
 // 所有窗口共用同一个应用图标, 否则新开的登录/子窗口会退回 Electron 默认图标
-var APP_ICON = path.join(__dirname, 'public/images/ico/app.ico');
+var APP_ICON = loadNativeIcon('public/images/logo/leanote.png') ||
+  loadNativeIcon('public/images/ico/app.ico') ||
+  path.join(__dirname, 'public/images/ico/app.ico');
 
 // 安全修复：拦截页面跳转与新窗口，外链只交给系统浏览器打开，
 // 避免 target=_blank 或重定向在应用内打开远程页面（渲染层带 Node 权限）。
@@ -375,7 +393,9 @@ function openIt() {
 
     console.log('show tray')
 
-    appIcon = new Tray(__dirname + '/public/images/tray/' + ( process.platform == 'darwin' ? 'trayTemplate.png' : 'tray.png'))
+    // 托盘图标同样不能用 asar 路径, 先读成 NativeImage
+    var trayIcon = loadNativeIcon('public/images/tray/' + (process.platform == 'darwin' ? 'trayTemplate.png' : 'tray.png'));
+    appIcon = new Tray(trayIcon || (__dirname + '/public/images/tray/' + ( process.platform == 'darwin' ? 'trayTemplate.png' : 'tray.png')))
     var contextMenu = Menu.buildFromTemplate([
       {
         label: arg.Open, click: function () {
